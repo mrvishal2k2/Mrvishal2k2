@@ -1,9 +1,12 @@
-# Renders profile stats and streak stats to SVGs committed into this repo.
+# Renders profile stats and streak stats to SVGs published on the dedicated
+# orphan branch `metrics-assets` as `github-actions[bot]`.
 #
 # Why this exists: cards served from shared third-party hosts frequently fail
-# or hit GitHub API quotas. This runs on a schedule instead, commits the results,
-# and the README points at local files — so nothing is fetched from a third party
-# when someone views the profile. It cannot rate-limit.
+# or hit GitHub API quotas. Publishing to a separate single-commit orphan branch
+# instead of `main` ensures:
+#   - SVGs are served by GitHub and cannot rate-limit.
+#   - Automated runs never count on the personal contribution graph or inflate streaks.
+#   - `main` stays clean (no SVG history bloat, no bot in Contributors).
 #
 # SETUP (one step, only you can do it):
 #   1. Create a classic PAT with the `repo` scope.
@@ -23,9 +26,15 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths:
+      - ".github/workflows/metrics.yml"
 
 permissions:
   contents: write
+
+concurrency:
+  group: metrics
+  cancel-in-progress: false
 
 jobs:
   metrics:
@@ -36,8 +45,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.METRICS_TOKEN }}
 
       - name: Render streak stats
         uses: DenverCoder1/github-readme-streak-stats@main
@@ -89,13 +96,47 @@ jobs:
           # scopes. The trophy card in README.md covers this instead.
           # plugin_achievements: yes
 
-      - name: Commit and push changes
+      - name: Publish SVGs to metrics-assets branch
         run: |
+          set -euo pipefail
+
+          mkdir -p assets
           if [ -d /metrics_renders ]; then
             sudo cp -rf /metrics_renders/* ./
-            sudo chown -R $(id -u):$(id -g) assets/
+            sudo chown -R "$(id -u):$(id -g)" assets/
           fi
-          git config user.name "Mrvishal2k2"
-          git config user.email "mrvishal2k2@users.noreply.github.com"
-          git add assets/github-metrics.svg assets/streak-stats.svg
-          git diff --staged --quiet || (git commit -m "Update profile metrics & streak stats [skip ci]" && git push)
+
+          test -s assets/github-metrics.svg
+          test -s assets/streak-stats.svg
+
+          OUT_DIR=$(mktemp -d)
+          cp assets/github-metrics.svg "$OUT_DIR/github-metrics.svg"
+          cp assets/streak-stats.svg "$OUT_DIR/streak-stats.svg"
+
+          # Skip pushing if the rendered SVGs are identical to what is already published
+          if git fetch --no-tags --depth=1 origin refs/heads/metrics-assets:refs/remotes/origin/metrics-assets 2>/dev/null; then
+            git show origin/metrics-assets:github-metrics.svg > "$OUT_DIR/prev-metrics.svg" 2>/dev/null || true
+            git show origin/metrics-assets:streak-stats.svg > "$OUT_DIR/prev-streak.svg" 2>/dev/null || true
+            if cmp -s "$OUT_DIR/github-metrics.svg" "$OUT_DIR/prev-metrics.svg" \
+               && cmp -s "$OUT_DIR/streak-stats.svg" "$OUT_DIR/prev-streak.svg"; then
+              echo "Rendered SVGs unchanged; skipping publish."
+              exit 0
+            fi
+          fi
+
+          # Publish as a single orphan commit on metrics-assets:
+          # - Never touches main (no fake contributions, no self-feeding streak, no repo bloat)
+          # - Authored by github-actions[bot] (never attributed to the personal account)
+          git branch -D metrics-assets 2>/dev/null || true
+          git checkout --orphan metrics-assets
+          git rm -rf --quiet --ignore-unmatch .
+          git clean -fdx --quiet
+
+          cp "$OUT_DIR/github-metrics.svg" ./github-metrics.svg
+          cp "$OUT_DIR/streak-stats.svg" ./streak-stats.svg
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add github-metrics.svg streak-stats.svg
+          git commit -m "Update profile metrics & streak stats"
+          git push --force origin metrics-assets
